@@ -117,6 +117,9 @@ class Rs485Stream : public gflib::IByteStream {
         // Blocks up to timeoutUs for the first byte. Returns 0 on timeout.
         size_t readBlocking(uint8_t* dst, size_t cap, int64_t timeoutUs);
 
+        // Carrier sense: waits for quietUs of silence (max maxUs), returns busy time, leaves bytes for the parser
+        int64_t waitQuiet(int64_t quietUs, int64_t maxUs);
+
     private:
         uart_port_t port_;
         int txPin_, rxPin_, dePin_;

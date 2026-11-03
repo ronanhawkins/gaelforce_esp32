@@ -4,6 +4,7 @@
 #include "esp_timer.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
+#include "hal/uart_ll.h"
 #include "pod_config.hpp"
 
 namespace hal {
@@ -174,7 +175,8 @@ void RvcImu::onFrame(const uint8_t* f) {
 
     // Negated because RVC is counter-clockwise positive and everything in
     // gflib is clockwise positive.
-    headingDeg_ = -(rawYawDeg_ + 360.0 * revolutions_);
+    const double unwrapped = rawYawDeg_ + 360.0 * revolutions_;
+    headingDeg_ = cfg::kImuReversed ? unwrapped : -unwrapped;
 
     ++frames_;
     lastFrameMs_ = static_cast<uint32_t>(esp_timer_get_time() / 1000);
@@ -241,6 +243,30 @@ size_t Rs485Stream::readBlocking(uint8_t* dst, size_t cap, int64_t timeoutUs) {
         if (rest > 0) n += static_cast<size_t>(rest);
     }
     return n;
+}
+
+int64_t Rs485Stream::waitQuiet(int64_t quietUs, int64_t maxUs) {
+    // FIFO + driver buffer: the driver alone hides a frame still in the FIFO
+    auto received = [this]() {
+        size_t buffered = 0;
+        uart_get_buffered_data_len(port_, &buffered);
+        return buffered + uart_ll_get_rxfifo_len(UART_LL_GET_HW(port_));
+    };
+
+    const int64_t startUs = esp_timer_get_time();
+    int64_t lastByteUs = startUs;
+    size_t seen = received();
+
+    for (;;) {
+        const int64_t now = esp_timer_get_time();
+        const size_t n = received();
+        if (n != seen) {
+            seen = n;
+            lastByteUs = now;
+        }
+        if (now - lastByteUs >= quietUs) return lastByteUs - startUs;
+        if (now - startUs >= maxUs) return maxUs;
+    }
 }
 
 size_t Rs485Stream::write(const uint8_t* src, size_t len) {

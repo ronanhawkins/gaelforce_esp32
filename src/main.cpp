@@ -36,6 +36,10 @@ gflib::OdomPoseSource g_odom(g_vert, g_horiz, g_imu, g_clock, cfg::makeOdom());
 gflib::Mcl g_mcl;
 tof::TofArray g_tof;
 
+// Last tick's MCL estimate: the frame is sent before this tick's MCL runs
+gflib::Pose g_reportMclPose;
+double g_reportConfidence = 0.0;
+
 led::StatusLed g_led;
 
 // State for rate-limited divergence recovery.
@@ -69,6 +73,11 @@ bool g_poseResetPending = false;
 // Pose frames the UART could not take whole. Should stay at zero
 // If higher baud is wrong or brain is transmitting over the link
 uint32_t g_droppedSends = 0;
+
+// Sends that waited for a reply still arriving; gaveUp = never went quiet
+uint32_t g_txDeferred = 0;
+uint32_t g_txDeferGaveUp = 0;
+int64_t g_txDeferMaxUs = 0;
 
 // instrumentation
 
@@ -259,21 +268,18 @@ void drainPending(uint32_t nowMs) {
     }
 }
 
-// Spends the tick's slack listening instead of sleeping. Returns when the
-// reply has been decoded or the window closes
-void listen(uint32_t nowMs, int64_t txStartUs, int64_t windowUs) {
+// Reads the reply until deadlineUs (a past deadline just drains the buffer); true once timed
+bool listen(uint32_t nowMs, int64_t txStartUs, int64_t deadlineUs) {
     // A dropped send provokes no reply, so the window still runs
     const bool timing = txStartUs != 0;
-    const int64_t windowStartUs = timing ? txStartUs : esp_timer_get_time();
-    const int64_t deadlineUs = windowStartUs + windowUs;
     uint8_t chunk[128];
 
     for (;;) {
         const int64_t remainingUs = deadlineUs - esp_timer_get_time();
-        if (remainingUs <= 0) break;
-
-        const size_t n = g_link.readBlocking(chunk, sizeof(chunk), remainingUs);
-        if (n == 0) break;   // window closed with nothing on the wire
+        const size_t n = remainingUs > 0
+                             ? g_link.readBlocking(chunk, sizeof(chunk), remainingUs)
+                             : g_link.read(chunk, sizeof(chunk));
+        if (n == 0) return false;   // window closed with nothing on the wire
 
         int64_t rttUs = 0;
         size_t pushed = 0;
@@ -298,7 +304,7 @@ void listen(uint32_t nowMs, int64_t txStartUs, int64_t windowUs) {
 
         if (rttUs != 0) {
             g_rtt.add(rttUs);
-            return;
+            return true;
         }
     }
 }
@@ -306,7 +312,7 @@ void listen(uint32_t nowMs, int64_t txStartUs, int64_t windowUs) {
 // Bench bring-up: print only the short encoder, IMU, pose and ToF lines. The
 // link, MCL and per-sensor diagnostic sections are noise until those parts
 // are wired, and they push the lines you are watching off the screen.
-constexpr bool kTelemetryCompact = true;
+constexpr bool kTelemetryCompact = false;
 
 // Frame count at the previous IMU line, for a frames/s figure. RVC streams
 // at 100Hz unprompted, so anything far from 100/s is wiring, not motion.
@@ -419,6 +425,10 @@ bool telemetrySection(int phase) {
                  s.versionMismatches, s.lengthErrors, s.unknownTypes, s.framesDecoded);
 
         if (g_droppedSends > 0) ESP_LOGW(kTag, "dropped sends %" PRIu32, g_droppedSends);
+
+        // Running totals, to line up with the link counters above
+        ESP_LOGI(kTag, "line busy at send %" PRIu32 " (gave up %" PRIu32 ", longest %.2f ms)",
+                 g_txDeferred, g_txDeferGaveUp, g_txDeferMaxUs / 1000.0);
         break;
     }
     case 9: {
@@ -525,6 +535,8 @@ extern "C" void app_main(void) {
     const gflib::MclConfig mclCfg = cfg::makeMcl();
     g_mcl.init(mclCfg, g_odom.getPose(), cfg::kMclSeedPosSigmaIn,
                cfg::kMclSeedHeadingSigmaDeg, g_bootId);
+    g_reportMclPose = g_mcl.estimate();
+    g_reportConfidence = g_mcl.confidenceAt(g_reportMclPose);
 
     // Warn every boot until the interior field size is confirmed.
     ESP_LOGW(kTag,
@@ -555,27 +567,8 @@ extern "C" void app_main(void) {
 
         g_odom.update();
 
-        // Predict from the deltas odometry actually accepted.
-        const int64_t mclStartUs = esp_timer_get_time();
-
-        const gflib::OdomPoseSource::IntegratedDeltas d = g_odom.lastDeltas();
-        g_mcl.predict(d.vertCounts, d.horizCounts, d.thetaDeg, g_odom.config().odom);
-
-        // Traverse the cloud once for gating, flags, and reporting.
-        const gflib::Pose mclPose = g_mcl.estimate();
-        const double confidence = g_mcl.confidenceAt(mclPose);
-
+        // Stale link: voltage unknown, brainInhibits stays false so a dropout can't stop corrections
         tof::GateContext gate;
-        gate.estimate = mclPose;
-        gate.confidence = static_cast<gflib::real>(confidence);
-        const gflib::Velocity vel = g_odom.getVelocity();
-        gate.omegaDegPerSec = vel.omegaDegPerSec;
-        gate.vxInPerSec = vel.vx;
-        gate.vyInPerSec = vel.vy;
-
-        // Treat stale drive voltage as unknown; yaw remains measured.
-        // A stale link leaves brainInhibits false ON PURPOSE: a dropout must not
-        // stop the pod correcting its pose.
         const bool statusFresh =
             g_haveStatus && !gflib::linkIsStale(nowMs, g_statusMs, cfg::kBrainStatusTimeoutMs);
         if (statusFresh) {
@@ -586,12 +579,45 @@ extern "C" void app_main(void) {
                 (g_status.flags & (gflib::BrainFlags::kDisabled | gflib::BrainFlags::kEstop)) != 0;
         }
 
+        // Send before the variable MCL/ToF work to keep a fixed phase, unless a reply is still arriving
+        const int64_t busyUs = g_link.waitQuiet(cfg::kTxQuietUs, cfg::kTxMaxDeferUs);
+        if (busyUs > 0) {
+            ++g_txDeferred;
+            if (busyUs >= cfg::kTxMaxDeferUs) ++g_txDeferGaveUp;
+            if (busyUs > g_txDeferMaxUs) g_txDeferMaxUs = busyUs;
+        }
+
+        const uint16_t flags = buildFlags(nowMs, g_reportConfidence);
+        const int64_t txStartUs = report(nowMs, flags, g_reportMclPose, g_reportConfidence);
+
+        // Predict from the deltas odometry actually accepted.
+        const int64_t mclStartUs = esp_timer_get_time();
+
+        const gflib::OdomPoseSource::IntegratedDeltas d = g_odom.lastDeltas();
+        g_mcl.predict(d.vertCounts, d.horizCounts, d.thetaDeg, g_odom.config().odom);
+
+        // Traverse the cloud once for gating and for the next tick's report.
+        const gflib::Pose mclPose = g_mcl.estimate();
+        const double confidence = g_mcl.confidenceAt(mclPose);
+        g_reportMclPose = mclPose;
+        g_reportConfidence = confidence;
+
+        gate.estimate = mclPose;
+        gate.confidence = static_cast<gflib::real>(confidence);
+        const gflib::Velocity vel = g_odom.getVelocity();
+        gate.omegaDegPerSec = vel.omegaDegPerSec;
+        gate.vxInPerSec = vel.vx;
+        gate.vyInPerSec = vel.vy;
+
         const int64_t mclPredictUs = esp_timer_get_time() - mclStartUs;
 
         // Poll one sensor per tick and time I2C separately.
         const int64_t tofStartUs = esp_timer_get_time();
         const gflib::SensorReading* fresh = g_tof.poll(gate);
         const int64_t tofUs = esp_timer_get_time() - tofStartUs;
+
+        // Take the reply before the MCL update, keeping its ~2.5 ms out of the RTT
+        bool replied = listen(nowMs, txStartUs, 0);
 
         const int64_t mclResumeUs = esp_timer_get_time();
         if (fresh != nullptr) {
@@ -617,24 +643,25 @@ extern "C" void app_main(void) {
         g_tofSumUs += tofUs;
         ++g_mclTicks;
 
-        const uint16_t flags = buildFlags(nowMs, confidence);
-
         led::Inputs li;
         constexpr uint16_t kSensorsOk = gflib::PoseFlags::kImuOk |
                                         gflib::PoseFlags::kVertPodOk |
                                         gflib::PoseFlags::kHorizPodOk;
         li.sensorFault = (flags & kSensorsOk) != kSensorsOk;
-        li.tofFault = g_tof.presentCount() < cfg::kTofCount;
+        for (int i = 0; i < cfg::kTofCount; ++i) {
+            if (cfg::kTofExpected[i] && !g_tof.status(i).present) li.tofFault = true;
+        }
         li.linkDown = (flags & gflib::PoseFlags::kLinkDegraded) != 0;
         li.brainDisabled = gate.brainInhibits;
         li.poseResetPending = (flags & gflib::PoseFlags::kPoseReset) != 0;
         li.mclNotConverged = (flags & gflib::PoseFlags::kMclConverged) == 0;
         g_led.update(nowMs, li);
 
-        const int64_t txStartUs = report(nowMs, flags, mclPose, confidence);
-
-        // Use a short window when no fresh Brain reply is expected.
-        listen(nowMs, txStartUs, statusFresh ? cfg::kRxWindowUs : cfg::kRxWindowIdleUs);
+        if (!replied) {
+            const int64_t deadlineUs =
+                tickUs + static_cast<int64_t>(cfg::kLoopPeriodMs) * 1000 - cfg::kRxDeadlineMarginUs;
+            replied = listen(nowMs, txStartUs, deadlineUs);
+        }
 
         g_loop.addWork(esp_timer_get_time() - tickUs);
 

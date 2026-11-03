@@ -19,13 +19,13 @@ using gflib::operator""_r;
 // Unavailable on this board and deliberately absent below: 0/45/46 strapping,
 // 19/20 USB, 26-32 SPI flash, 33-37 the octal PSRAM die -- the N8R8 module
 // bonds those whether or not the software enables PSRAM.
-// 43/44 are the console UART. That leaves 1-18, 21, 38-42, and 48 for the LED.
+// 43/44 are the console UART. That leaves 1-18, 21, 38-42 and 48.
 
 // Quadrature pods, through the SN74LVC245A. The 245 drives actively, so the
 // PCNT channels' default pull-ups are along for the ride and harmless.
 //
-// Onboard WS2812. May need to change to 38 if doesn't work
-constexpr int kStatusLedPin = 48;
+// Onboard WS2812. 38 on DevKitC-1 v1.1
+constexpr int kStatusLedPin = 38;
 
 constexpr int kVertEncAPin  = 40;
 constexpr int kVertEncBPin  = 39;
@@ -36,6 +36,9 @@ constexpr int kHorizEncBPin = 41;
 // The P0 jumper on the breakout must be bridged or it comes up in I2C mode
 // and this pin stays silent forever -- indistinguishable from a broken wire.
 constexpr int kImuRxPin = 8;
+
+// Clockwise turn should make heading go up, otherwise flip this v al
+constexpr bool kImuReversed = true;
 
 // SP3485. DE and RE are tied together and driven as UART RTS, which lets
 // uart_set_mode(UART_MODE_RS485_HALF_DUPLEX) handle the turnaround in
@@ -82,8 +85,8 @@ constexpr int kPcntLowLimit  = -32000;
 
 // odom geometry
 
-// Confirmed: the pods are mounted as a diamond, not forward/sideways.
-constexpr real kPodAngleDeg = 45.0_r;
+// Angle of odom pod
+constexpr real kPodAngleDeg = 0.0_r;
 
 // PLACEHOLDERS. Signed perpendicular distances from the tracking centre --
 // the sign matters as much as the magnitude, because a sign error injects
@@ -109,13 +112,16 @@ inline gflib::OdomSourceConfig makeOdom() {
 
 constexpr uint32_t kLoopPeriodMs = 10;
 
-// Spent draining the RX line after the pose frame goes out
-constexpr int64_t kRxWindowUs = 8000;
+// Reply listen ends this far before the next tick, leaving time for telemetry
+constexpr int64_t kRxDeadlineMarginUs = 2500;
 
-constexpr int64_t kRxWindowIdleUs = 1000;
+// Line counts as idle after two byte-times (43us each) with no new byte
+constexpr int64_t kTxQuietUs = 100;
 
-// Three missed replies. The Brain sends one per pose frame, so this is a link
-// that has actually stopped rather than one that dropped a frame.
+// Longer than a 23-byte reply (1.0ms), short enough to keep the send's phase
+constexpr int64_t kTxMaxDeferUs = 1500;
+
+// Three missed replies: a stopped link, not one dropped frame
 constexpr uint32_t kBrainStatusTimeoutMs = 30;
 
 // IMU timeout, if longer than this then likely dead connection
@@ -137,6 +143,9 @@ inline real airTimeMs(size_t bytes) {
 // Indices must match SensorReading::mountIndex.
 enum TofIndex : int { kTofFront = 0, kTofRight = 1, kTofRear = 2, kTofLeft = 3 };
 constexpr int kTofCount = 4;
+
+// Sensors whose absence faults the status LED; set true as each is fitted
+constexpr bool kTofExpected[kTofCount] = {true, false, false, false};
 
 // All TMF8821s boot at volatile address 0x41.
 constexpr uint8_t kTofBootAddr = 0x41;

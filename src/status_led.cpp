@@ -15,7 +15,7 @@ constexpr uint16_t kShortTicks = 3;
 constexpr uint16_t kLongTicks = 9;
 
 // out of 255
-constexpr uint8_t kMax = 100;
+constexpr uint8_t kMax = 20;
 
 //refresh frequency
 constexpr uint32_t kRefreshMs = 50;
@@ -23,8 +23,8 @@ constexpr uint32_t kRefreshMs = 50;
 //how long to hold error statuses
 constexpr uint32_t kHoldMs = 1000;
 
-constexpr uint32_t kFlashPeriodMs = 500;
-constexpr uint32_t kQuickFlashPeriodMs = 150;
+constexpr uint32_t kFlashPeriodMs = 2000;
+constexpr uint32_t kQuickFlashPeriodMs = 200;
 constexpr uint32_t kPulsePeriodMs = 2000;
 
 struct Pattern {
