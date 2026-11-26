@@ -55,9 +55,11 @@ class PcntEncoder : public gflib::IEncoder {
 // 100Hz, receive only.
 //
 //   [0][1]   0xAA 0xAA
-//   [2]      index, rolls 0..255
+//   [2]      index, rolls 0..255, one step per 10 ms frame
 //   [3][4]   yaw, int16 LE, 0.01 deg, counter-clockwise positive
-//   [5..17]  pitch, roll, accel, reserved -- unused here
+//   [5][6]   pitch, int16 LE, 0.01 deg
+//   [7][8]   roll, int16 LE, 0.01 deg
+//   [9..17]  accel, reserved -- unused here
 //   [18]     checksum: sum of [2..17] truncated to 8 bits
 class RvcImu : public gflib::IImu {
     public:
@@ -72,6 +74,10 @@ class RvcImu : public gflib::IImu {
 
         // Unwrapped, clockwise positive, 0 = +Y, as IImu requires.
         double getHeadingDeg() const override { return headingDeg_; }
+
+        // Fore/aft, front up positive, trimmed to read zero on a level floor.
+        double getTiltDeg() const { return tiltDeg_; }
+        double getTiltRateDegPerSec() const { return tiltRateDps_; }
 
         uint32_t frameCount() const { return frames_; }
         uint32_t checksumErrors() const { return badChecksums_; }
@@ -96,6 +102,11 @@ class RvcImu : public gflib::IImu {
         // latched, CW+
         double headingDeg_ = 0.0;
         bool seeded_ = false;
+
+        double tiltDeg_ = 0.0;
+        double tiltRateDps_ = 0.0;
+        uint8_t tiltIndex_ = 0;
+        bool haveTilt_ = false;
 
         uint32_t frames_ = 0;
         uint32_t badChecksums_ = 0;

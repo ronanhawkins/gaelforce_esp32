@@ -137,6 +137,9 @@ esp_err_t TofArray::begin() {
                      i, dev_[i].calibrationStatus());
         }
 
+        // Stall clock starts at start, so a sensor that never publishes is caught too.
+        lastResultUs_[i] = esp_timer_get_time();
+
         // Stagger free-running publications by one tick.
         vTaskDelay(pdMS_TO_TICKS(cfg::kTofStaggerMs));
     }
@@ -256,7 +259,37 @@ Reject TofArray::reduce(int i, const RawResult& r, const GateContext& ctx,
     return Reject::None;
 }
 
+void TofArray::checkStalls(int64_t nowUs) {
+    const int64_t stallUs = static_cast<int64_t>(cfg::kTofStallMs) * 1000;
+    const int64_t restartUs = static_cast<int64_t>(cfg::kTofRestartIntervalMs) * 1000;
+
+    for (int i = 0; i < cfg::kTofCount; ++i) {
+        SensorStatus& s = status_[i];
+        if (!s.present || nowUs - lastResultUs_[i] < stallUs) continue;
+
+        if (!s.stale) {
+            s.stale = true;
+            ++s.stalls;
+            ESP_LOGW(kTag, "tof%d stalled: no record for %lld ms", i,
+                     (nowUs - lastResultUs_[i]) / 1000);
+        }
+        if (nowUs - lastRestartUs_[i] < restartUs) continue;
+
+        // Stop and re-arm MEASURE: it still ACKs at its address, it has just stopped
+        // publishing. A full bringUp would block for ~300 ms and toggle EN on a shared chain.
+        lastRestartUs_[i] = nowUs;
+        ++s.restarts;
+        dev_[i].stopMeasuring();
+        const esp_err_t e = dev_[i].startMeasuring();
+        haveTid_[i] = false;   // a restarted sequence may reuse the last tid
+        ESP_LOGW(kTag, "tof%d restart %" PRIu32 ": %s", i, s.restarts, esp_err_to_name(e));
+        return;   // one restart per tick bounds the cost
+    }
+}
+
 const gflib::SensorReading* TofArray::poll(const GateContext& ctx) {
+    checkStalls(esp_timer_get_time());
+
     // INT_STATUS is one byte, the result is kResultBytes. Checking all four and
     // reading only the ready one drops the time to notice a publication from a
     // full round-robin to one tick. kTofStaggerMs keeps at most one ready.
@@ -286,6 +319,11 @@ const gflib::SensorReading* TofArray::poll(const GateContext& ctx) {
     haveTid_[i] = true;
 
     SensorStatus& s = status_[i];
+    lastResultUs_[i] = esp_timer_get_time();
+    if (s.stale) {
+        s.stale = false;
+        ESP_LOGI(kTag, "tof%d publishing again", i);
+    }
     if (s.results == 0) {
         // Measure startup latency under the active configuration.
         s.firstResultMs = static_cast<uint32_t>(esp_timer_get_time() / 1000);

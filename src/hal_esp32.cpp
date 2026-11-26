@@ -96,7 +96,14 @@ void PcntEncoder::sample() {
 namespace {
 constexpr uint8_t kRvcHeader = 0xAA;
 constexpr uint8_t kRvcFrameLen = 19;
-constexpr double kRvcYawLsbDeg = 0.01;
+constexpr double kRvcAngleLsbDeg = 0.01;
+constexpr double kRvcFramePeriodS = 0.01;      // RVC streams at a fixed 100 Hz
+constexpr uint8_t kRvcMaxRateGapFrames = 10;   // past this the old angle is too stale to difference
+
+int16_t rvcI16(const uint8_t* f, int at) {
+    return static_cast<int16_t>(static_cast<uint16_t>(f[at]) |
+                                (static_cast<uint16_t>(f[at + 1]) << 8));
+}
 
 // Two ticks of frames plus slack.
 constexpr int kRvcRxBufBytes = 512;
@@ -158,9 +165,8 @@ void RvcImu::feed(const uint8_t* data, size_t len) {
 }
 
 void RvcImu::onFrame(const uint8_t* f) {
-    const int16_t raw = static_cast<int16_t>(static_cast<uint16_t>(f[3]) |
-                                             (static_cast<uint16_t>(f[4]) << 8));
-    const double yawDeg = raw * kRvcYawLsbDeg;   // wrapped, CCW+
+    const double yawDeg = rvcI16(f, 3) * kRvcAngleLsbDeg;   // wrapped, CCW+
+    const int64_t nowUs = esp_timer_get_time();
 
     if (!seeded_) {
         rawYawDeg_ = yawDeg;
@@ -178,8 +184,23 @@ void RvcImu::onFrame(const uint8_t* f) {
     const double unwrapped = rawYawDeg_ + 360.0 * revolutions_;
     headingDeg_ = cfg::kImuReversed ? unwrapped : -unwrapped;
 
+    // Gravity-referenced and never near +-180, so no unwrap
+    const double rawTilt = rvcI16(f, cfg::kTiltFromRoll ? 7 : 5) * kRvcAngleLsbDeg;
+    const double tilt = (cfg::kTiltReversed ? -rawTilt : rawTilt) - cfg::kTiltTrimDeg;
+
+    // dt from the sensor's frame index, not parse time: two frames parsed in one sample() are 10 ms apart, not 0
+    const uint8_t index = f[2];
+    const uint8_t steps = static_cast<uint8_t>(index - tiltIndex_);
+    if (haveTilt_ && steps > 0 && steps <= kRvcMaxRateGapFrames) {
+        const double rate = (tilt - tiltDeg_) / (steps * kRvcFramePeriodS);
+        tiltRateDps_ += cfg::kTiltRateAlpha * (rate - tiltRateDps_);
+    }
+    tiltDeg_ = tilt;
+    tiltIndex_ = index;
+    haveTilt_ = true;
+
     ++frames_;
-    lastFrameMs_ = static_cast<uint32_t>(esp_timer_get_time() / 1000);
+    lastFrameMs_ = static_cast<uint32_t>(nowUs / 1000);
 }
 
 bool RvcImu::ok(uint32_t nowMs) const {

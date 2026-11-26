@@ -228,6 +228,9 @@ int64_t report(uint32_t nowMs, uint16_t flags, const gflib::Pose& mcl, double co
     rep.vyInchesPerSec = static_cast<float>(v.vy);
     rep.omegaDegPerSec = static_cast<float>(v.omegaDegPerSec);
 
+    rep.tiltDegrees = static_cast<float>(g_imu.getTiltDeg());
+    rep.tiltRateDegPerSec = static_cast<float>(g_imu.getTiltRateDegPerSec());
+
     uint8_t frame[gflib::kLinkMaxFrame];
     const size_t n = g_writer.poseReport(rep, frame, sizeof(frame));
     if (n == 0) return 0;
@@ -316,6 +319,9 @@ constexpr bool kTelemetryCompact = false;
 
 // Frame count at the previous IMU line, for a frames/s figure. RVC streams
 // at 100Hz unprompted, so anything far from 100/s is wiring, not motion.
+// Frames decoded at the previous rtt line, for a replies-per-window figure.
+uint32_t g_rxSnapFrames = 0;
+
 int64_t g_imuSnapUs = 0;
 uint32_t g_imuSnapFrames = 0;
 
@@ -324,17 +330,31 @@ const char* const kRejectName[] = {"ok", "absent", "noret", "range",
 const char* const kTofName[cfg::kTofCount] = {"front", "right", "rear", "left"};
 static_assert(cfg::kTofCount == 4, "telemetry cases 3-6 print one ToF line each");
 
+// Plain printf, not ESP_LOG: its "I (12345) pod: " prefix costs 15 columns a line.
+// Lines stay under ~56 columns: a 6-wide label, then values, continuation lines indented.
+constexpr const char* kIndent = "      ";
+
+
+// Appends " name n" for each non-zero count, so a healthy sensor prints nothing.
+void appendNonZero(char* buf, size_t cap, const char* name, uint32_t n) {
+    if (n == 0) return;
+    const size_t len = std::strlen(buf);
+    if (len < cap) std::snprintf(buf + len, cap - len, " %s %" PRIu32, name, n);
+}
+
 // ONE SECTION PER TICK. The console blocks and the whole dump is ~1.7kB, which
 // overruns vTaskDelayUntil; the catch-up ticks then hand OdomPoseSource an
 // elapsedMs of 0 or 1 and turn encoder quantisation into a bogus velocity.
 bool telemetrySection(int phase) {
     switch (phase) {
     case 0: {
+        printf("\n-- %.1f s ------------------------------------\n",
+               esp_timer_get_time() / 1e6);
         // Inches are only as right as kTrackingWheelDiaIn.
         const gflib::OdomConfig& oc = g_odom.config().odom;
         const double v = g_vert.getCounts();
         const double h = g_horiz.getCounts();
-        printf("enc  v %+7.0f %+7.2fin  h %+7.0f %+7.2fin\n", v, v * oc.vertInchesPerCount,
+        printf("enc   v %+6.0f %+6.2fin  h %+6.0f %+6.2fin\n", v, v * oc.vertInchesPerCount,
                h, h * oc.horizInchesPerCount);
         break;
     }
@@ -351,22 +371,26 @@ bool telemetrySection(int phase) {
         if (hdg < 0.0) hdg += 360.0;
 
         if (g_imu.ok(g_clock.millisNow())) {
-            printf("imu  %6.2f deg  %3.0f/s\n", hdg, fps);
+            printf("imu   %6.2f deg  %3.0f/s\n", hdg, fps);
+            printf("tilt  %+6.2f deg  %+7.1f deg/s\n", g_imu.getTiltDeg(),
+                   g_imu.getTiltRateDegPerSec());
         } else {
-            printf("imu  NO FRAMES (P0/ground/RX)\n");
+            printf("imu   !! NO FRAMES (P0/ground/RX)\n");
         }
-        if (g_imu.checksumErrors() > 0) printf("imu  bad checksums %" PRIu32 "\n", g_imu.checksumErrors());
+        if (g_imu.checksumErrors() > 0) {
+            printf("%s!! bad checksums %" PRIu32 "\n", kIndent, g_imu.checksumErrors());
+        }
         break;
     }
     case 2: {
         const gflib::Pose p = g_odom.getPose();
-        printf("pose x %+7.2f  y %+7.2f  th %+7.2f\n", p.x, p.y, p.thetaDeg);
+        printf("pose  x %+7.2f  y %+7.2f  th %+7.2f\n", p.x, p.y, p.thetaDeg);
 
         if (!kTelemetryCompact && g_loop.ticks > 0) {
             const double meanPeriodUs = static_cast<double>(g_loop.periodSumUs) / g_loop.ticks;
-            ESP_LOGI(kTag, "loop %.2f/%.2f/%.2f ms work %.2f", g_loop.periodMinUs / 1000.0,
-                     meanPeriodUs / 1000.0, g_loop.periodMaxUs / 1000.0,
-                     g_loop.workMaxUs / 1000.0);
+            printf("loop  %.2f/%.2f/%.2f ms  work %.2f\n", g_loop.periodMinUs / 1000.0,
+                   meanPeriodUs / 1000.0, g_loop.periodMaxUs / 1000.0,
+                   g_loop.workMaxUs / 1000.0);
         }
         // Reset per section, so each window covers only what it reported.
         g_loop.reset();
@@ -380,21 +404,27 @@ bool telemetrySection(int phase) {
         // A zone reading 0 had no target.
         const int i = phase - 3;
         const tof::SensorStatus& t = g_tof.status(i);
+        const char* label = i == 0 ? "tof   " : kIndent;
         if (!t.present) {
-            printf("tof %-5s ABSENT\n", kTofName[i]);
+            printf("%s%-5s !! ABSENT\n", label, kTofName[i]);
         } else if (t.results == 0) {
-            printf("tof %-5s no result yet\n", kTofName[i]);
+            printf("%s%-5s no result yet\n", label, kTofName[i]);
+        } else if (t.stale) {
+            printf("%s%-5s !! STALLED (restarts %" PRIu32 ")\n", label, kTofName[i], t.restarts);
         } else {
-            printf("tof %-5s %4u %4u %4u %4u mm %6.2fin %s\n", kTofName[i], t.lastZoneMm[0],
-                   t.lastZoneMm[1], t.lastZoneMm[2], t.lastZoneMm[3],
+            printf("%s%-5s %4u %4u %4u %4u  %6.2fin %s\n", label, kTofName[i],
+                   t.lastZoneMm[0], t.lastZoneMm[1], t.lastZoneMm[2], t.lastZoneMm[3],
                    static_cast<double>(t.lastMedianInches),
                    kRejectName[static_cast<int>(t.lastReject)]);
         }
-        if (i < cfg::kTofCount - 1) break;
-        printf("\n");
-        return kTelemetryCompact;
+        return i == cfg::kTofCount - 1 && kTelemetryCompact;
     }
     case 7: {
+        // Replies decoded this window; rx above timed means they arrived after the listen closed
+        const uint32_t framesNow = g_parser.stats().framesDecoded;
+        const uint32_t rx = framesNow - g_rxSnapFrames;
+        g_rxSnapFrames = framesNow;
+
         if (g_rtt.samples > 0) {
             // Air time is exact at this baud and must come off before the
             // remainder is halved
@@ -405,52 +435,55 @@ bool telemetrySection(int phase) {
             const double unknownMs = meanRttMs - poseAirMs - statusAirMs;
             const double oneWayMs = poseAirMs + unknownMs / 2.0;
 
-            ESP_LOGI(kTag,
-                     "rtt %.2f/%.2f/%.2f ms n=%" PRIu32
-                     " | air pose %.2f status %.2f | transit %.2f ms",
-                     g_rtt.minUs / 1000.0, meanRttMs, g_rtt.maxUs / 1000.0, g_rtt.samples,
-                     poseAirMs, statusAirMs, oneWayMs);
+            printf("rtt   %.2f/%.2f/%.2f ms  rx %" PRIu32 "  timed %" PRIu32 "\n",
+                   g_rtt.minUs / 1000.0, meanRttMs, g_rtt.maxUs / 1000.0, rx, g_rtt.samples);
+            printf("%sair %.2f + %.2f  transit %.2f ms\n", kIndent, poseAirMs, statusAirMs,
+                   oneWayMs);
         } else {
-            ESP_LOGW(kTag, "rtt: no BrainStatus replies this window");
+            printf("rtt   !! none timed  rx %" PRIu32 "\n", rx);
         }
         g_rtt.reset();
         break;
     }
     case 8: {
         const gflib::LinkStats& s = g_parser.stats();
-        ESP_LOGI(kTag,
-                 "link crc %" PRIu32 " resync %" PRIu32 " dropped %" PRIu32 " ooo %" PRIu32
-                 " ver %" PRIu32 " len %" PRIu32 " unk %" PRIu32 " frames %" PRIu32,
-                 s.crcErrors, s.resyncBytes, s.droppedFrames, s.outOfOrderFrames,
-                 s.versionMismatches, s.lengthErrors, s.unknownTypes, s.framesDecoded);
+        printf("link  frames %" PRIu32 "  crc %" PRIu32 "  resync %" PRIu32 "  drop %" PRIu32 "\n",
+               s.framesDecoded, s.crcErrors, s.resyncBytes, s.droppedFrames);
 
-        if (g_droppedSends > 0) ESP_LOGW(kTag, "dropped sends %" PRIu32, g_droppedSends);
+        // The rare ones, only when they happen
+        char rare[96] = "";
+        appendNonZero(rare, sizeof(rare), "ooo", s.outOfOrderFrames);
+        appendNonZero(rare, sizeof(rare), "ver", s.versionMismatches);
+        appendNonZero(rare, sizeof(rare), "len", s.lengthErrors);
+        appendNonZero(rare, sizeof(rare), "unk", s.unknownTypes);
+        appendNonZero(rare, sizeof(rare), "sends-dropped", g_droppedSends);
+        if (rare[0] != '\0') printf("%s!!%s\n", kIndent, rare);
 
         // Running totals, to line up with the link counters above
-        ESP_LOGI(kTag, "line busy at send %" PRIu32 " (gave up %" PRIu32 ", longest %.2f ms)",
-                 g_txDeferred, g_txDeferGaveUp, g_txDeferMaxUs / 1000.0);
+        if (g_txDeferred > 0) {
+            printf("%sbusy at send %" PRIu32 " (gave up %" PRIu32 ", max %.2f ms)\n", kIndent,
+                   g_txDeferred, g_txDeferGaveUp, g_txDeferMaxUs / 1000.0);
+        }
         break;
     }
     case 9: {
         // spread is how much the particles agree, NOT how right they are.
         const gflib::Pose m = g_mcl.estimate();
-        ESP_LOGI(kTag,
-                 "mcl %.2f %.2f %.2f | conf %.2f spread %.2f hdg-sd %.2f ess %.0f/%d"
-                 " | gated %" PRIu32 " diverged %" PRIu32 " reseeds %" PRIu32 "%s",
-                 m.x, m.y, m.thetaDeg, g_mcl.confidenceAt(m), g_mcl.positionStdDevInches(),
-                 g_mcl.headingStdDevDeg(), g_mcl.effectiveSampleSize(), g_mcl.particleCount(),
-                 g_mcl.gatedReadings(), g_mcl.divergences(), g_mclReseeds,
-                 g_mcl.diverged() ? " DIVERGED" : "");
+        printf("mcl   x %+7.2f  y %+7.2f  th %+7.2f%s\n", m.x, m.y, m.thetaDeg,
+               g_mcl.diverged() ? "  !! DIVERGED" : "");
+        printf("%sconf %.2f  spread %.2f  hdg-sd %.2f\n", kIndent, g_mcl.confidenceAt(m),
+               g_mcl.positionStdDevInches(), g_mcl.headingStdDevDeg());
+        printf("%sess %.0f/%d  gated %" PRIu32 "  div %" PRIu32 "  reseed %" PRIu32 "\n",
+               kIndent, g_mcl.effectiveSampleSize(), g_mcl.particleCount(),
+               g_mcl.gatedReadings(), g_mcl.divergences(), g_mclReseeds);
         break;
     }
     case 10: {
         if (g_mclTicks > 0) {
-            ESP_LOGI(kTag,
-                     "cost mcl %.2f/%.2f ms | tof i2c %.2f/%.2f ms  mean/max over %" PRIu32
-                     " ticks (%d particles)",
-                     (static_cast<double>(g_mclSumUs) / g_mclTicks) / 1000.0, g_mclMaxUs / 1000.0,
-                     (static_cast<double>(g_tofSumUs) / g_mclTicks) / 1000.0, g_tofMaxUs / 1000.0,
-                     g_mclTicks, g_mcl.particleCount());
+            // mean/max over the window
+            printf("cost  mcl %.2f/%.2f  tof %.2f/%.2f ms\n",
+                   (static_cast<double>(g_mclSumUs) / g_mclTicks) / 1000.0, g_mclMaxUs / 1000.0,
+                   (static_cast<double>(g_tofSumUs) / g_mclTicks) / 1000.0, g_tofMaxUs / 1000.0);
         }
         g_mclMaxUs = 0;
         g_mclSumUs = 0;
@@ -466,27 +499,25 @@ bool telemetrySection(int phase) {
 
         const tof::SensorStatus& t = g_tof.status(i);
         if (!t.present) {
-            ESP_LOGW(kTag, "tof%d ABSENT (never enumerated)", i);
+            printf("tof%d  !! ABSENT (never enumerated)\n", i);
         } else {
-            ESP_LOGI(kTag,
-                     "tof%d @0x%02X cal 0x%02X t1st %" PRIu32 " ms | zones %4u/%3u %4u/%3u %4u/%3u %4u/%3u mm/conf"
-                     " | med %6.2f lag %+5.2f in %s | n %" PRIu32 " ok %" PRIu32
-                     " noret %" PRIu32 " range %" PRIu32 " disp %" PRIu32
-                     " obliq %" PRIu32 " motion %" PRIu32 " sat %" PRIu32
-                     " nogate %" PRIu32 " bus %" PRIu32,
-                     i, t.address, t.calibrationStatus, t.firstResultMs,
-                     t.lastZoneMm[0], t.lastZoneConf[0], t.lastZoneMm[1], t.lastZoneConf[1],
-                     t.lastZoneMm[2], t.lastZoneConf[2], t.lastZoneMm[3], t.lastZoneConf[3],
-                     t.lastMedianInches, t.lastLagInches,
-                     kRejectName[static_cast<int>(t.lastReject)],
-                     t.results, t.accepted,
-                     t.rejects[static_cast<int>(tof::Reject::NoReturn)],
-                     t.rejects[static_cast<int>(tof::Reject::OutOfRange)],
-                     t.rejects[static_cast<int>(tof::Reject::Dispersion)],
-                     t.rejects[static_cast<int>(tof::Reject::Oblique)],
-                     t.rejects[static_cast<int>(tof::Reject::Motion)],
-                     t.rejects[static_cast<int>(tof::Reject::Saturated)],
-                     t.incidenceUncomputable, t.busErrors);
+            printf("tof%d  @%02X cal %02X  1st %" PRIu32 "ms  lag %+.2fin\n", i, t.address,
+                   t.calibrationStatus, t.firstResultMs, static_cast<double>(t.lastLagInches));
+            printf("%sconf %3u %3u %3u %3u\n", kIndent, t.lastZoneConf[0], t.lastZoneConf[1],
+                   t.lastZoneConf[2], t.lastZoneConf[3]);
+
+            // Totals since boot; rejects only when non-zero.
+            char line[128] = "";
+            std::snprintf(line, sizeof(line), "n %" PRIu32 " ok %" PRIu32, t.results, t.accepted);
+            for (int r = static_cast<int>(tof::Reject::NoReturn);
+                 r <= static_cast<int>(tof::Reject::Saturated); ++r) {
+                appendNonZero(line, sizeof(line), kRejectName[r], t.rejects[r]);
+            }
+            appendNonZero(line, sizeof(line), "nogate", t.incidenceUncomputable);
+            appendNonZero(line, sizeof(line), "bus", t.busErrors);
+            appendNonZero(line, sizeof(line), "stalls", t.stalls);
+            appendNonZero(line, sizeof(line), "restarts", t.restarts);
+            printf("%s%s\n", kIndent, line);
         }
         return i == cfg::kTofCount - 1;
     }
@@ -649,7 +680,8 @@ extern "C" void app_main(void) {
                                         gflib::PoseFlags::kHorizPodOk;
         li.sensorFault = (flags & kSensorsOk) != kSensorsOk;
         for (int i = 0; i < cfg::kTofCount; ++i) {
-            if (cfg::kTofExpected[i] && !g_tof.status(i).present) li.tofFault = true;
+            const tof::SensorStatus& ts = g_tof.status(i);
+            if (cfg::kTofExpected[i] && (!ts.present || ts.stale)) li.tofFault = true;
         }
         li.linkDown = (flags & gflib::PoseFlags::kLinkDegraded) != 0;
         li.brainDisabled = gate.brainInhibits;

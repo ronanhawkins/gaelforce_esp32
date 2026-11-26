@@ -40,6 +40,15 @@ constexpr int kImuRxPin = 8;
 // Clockwise turn should make heading go up, otherwise flip this v al
 constexpr bool kImuReversed = true;
 
+// Which RVC angle is fore/aft tilt; depends on how the board is mounted
+constexpr bool kTiltFromRoll = false;
+// Lifting the front should make tilt go up, otherwise flip this
+constexpr bool kTiltReversed = false;
+// Tilt read with the robot on a level floor, subtracted so level reads zero
+constexpr double kTiltTrimDeg = -5.0;
+// EMA weight on the differentiated tilt rate; higher is faster and noisier
+constexpr double kTiltRateAlpha = 0.3;
+
 // SP3485. DE and RE are tied together and driven as UART RTS, which lets
 // uart_set_mode(UART_MODE_RS485_HALF_DUPLEX) handle the turnaround in
 // hardware. Doing it from software is the classic RS-485 bug: release a bit
@@ -131,7 +140,7 @@ constexpr uint32_t kImuFrameTimeoutMs = 50;
 constexpr real kBitsPerSerialByte = 10.0_r;
 
 // Air time is exactly computable and must be subtracted from a round trip
-// before halving it: the pose frame is 56 bytes and the status reply 23, so
+// before halving it: the pose frame is 64 bytes and the status reply 23, so
 // splitting the raw figure evenly biases the result by most of a millisecond.
 inline real airTimeMs(size_t bytes) {
     return (static_cast<real>(bytes) * kBitsPerSerialByte * 1000.0_r)
@@ -167,6 +176,11 @@ constexpr uint32_t kTofAppStartTimeoutMs = 500;
 //staggered 70ms captures
 constexpr uint16_t kTofPeriodMs = 70;
 constexpr uint32_t kTofStaggerMs = 17;
+
+// Four missed periods: the sensor has stopped publishing, not just one slow record
+constexpr uint32_t kTofStallMs = 4 * kTofPeriodMs;
+// Restart a stalled sensor at most this often; a failed restart can block up to two command timeouts
+constexpr uint32_t kTofRestartIntervalMs = 2000;
 
 // User-defined, single capture: 2 SPADs tall and centred. The stock 4x4 row sat
 // off-axis and floor-saturated at ~64in. Reverting means restoring the angles.

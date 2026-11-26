@@ -51,6 +51,11 @@ struct SensorStatus {
 
     // Incidence checks skipped because the mount estimate was outside the field.
     uint32_t incidenceUncomputable = 0;
+
+    // No new record for kTofStallMs; the last* fields are then stale, not current.
+    bool     stale = false;
+    uint32_t stalls = 0;
+    uint32_t restarts = 0;
 };
 
 static_assert(static_cast<int>(Reject::Saturated) == 7,
@@ -93,6 +98,9 @@ class TofArray {
         // Wall incidence in degrees, or negative when outside the field.
         real incidenceDeg(const gflib::Pose& at, const gflib::SensorMount& m) const;
 
+        // Flags sensors that stopped publishing and restarts at most one per call.
+        void checkStalls(int64_t nowUs);
+
         Tmf8821 dev_[cfg::kTofCount];
         SensorStatus status_[cfg::kTofCount];
         gflib::SensorReading readings_[cfg::kTofCount];
@@ -105,6 +113,9 @@ class TofArray {
         // Tells a fresh record from a re-read.
         uint8_t lastTid_[cfg::kTofCount] = {};
         bool haveTid_[cfg::kTofCount] = {};
+
+        int64_t lastResultUs_[cfg::kTofCount] = {};
+        int64_t lastRestartUs_[cfg::kTofCount] = {};
 
         real halfW_ = 72.0_r;
         real halfH_ = 72.0_r;
